@@ -360,9 +360,14 @@ namespace ReFsBlockClone
                 cancellationToken.ThrowIfCancellationRequested();
                 if (progress != null) progress.Report(new CloneProgress((long)srcSize, (long)srcSize));
 
-                SetDisposition(hOut, false);
-                dispositionSet = false;
+                // Keep delete-pending ARMED through ADS copy, metadata mirroring
+                // and the sparse re-assert. Clearing it earlier left a crash window
+                // where a killed process could leave a destination with complete
+                // main data but incomplete named streams. ADS are separate streams
+                // and can be created while the main stream is delete-pending (the
+                // main handle carries FILE_SHARE_DELETE); CI case [19] verifies this.
                 CopyAlternateStreams(src, dst, altStreams, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 CopyMetadata(hIn, hOut);
                 // FileBasicInfo cannot carry the sparse flag (it is FSCTL-only);
                 // re-assert it in case the attribute write dropped it.
@@ -373,6 +378,10 @@ namespace ReFsBlockClone
                             IntPtr.Zero, 0, IntPtr.Zero, 0, out sparseDummy, IntPtr.Zero))
                         _log("警告：重新标记目标稀疏失败（Win32 " + Marshal.GetLastWin32Error() + "）。");
                 }
+                // Everything is on disk: disarm delete-pending as the very last step
+                // so any failure or process kill before this point removes the target.
+                SetDisposition(hOut, false);
+                dispositionSet = false;
                 _log("克隆完成。");
             }
             catch

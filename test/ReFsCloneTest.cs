@@ -719,6 +719,41 @@ internal static class ReFsCloneTest
             }
             File.Delete(d18s); File.Delete(d18d);
 
+            // [19] delete-pending must cover the ADS/metadata phase: verify an ADS
+            // can be created while the MAIN stream is delete-pending (main handle
+            // carries FILE_SHARE_DELETE), and that closing the handle removes the
+            // whole file. This is the capability the engine relies on to keep
+            // delete-pending armed until every stream is on disk (no crash window).
+            Console.WriteLine("\n[19] ADS creation under delete-pending main stream");
+            var d19 = Path.Combine(dir, "d19.dp");
+            File.Delete(d19);
+            IntPtr h19 = CreateFileW(d19, GENERIC_READ | GENERIC_WRITE | 0x10000 /*DELETE*/,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                IntPtr.Zero, CREATE_ALWAYS, 0, IntPtr.Zero);
+            if (h19 == new IntPtr(-1))
+            {
+                Info("cannot create d19 (Win32 " + Marshal.GetLastWin32Error() + "); case skipped");
+            }
+            else
+            {
+                IntPtr disp = Marshal.AllocHGlobal(1);
+                Marshal.WriteByte(disp, 0, 1); // FILE_DISPOSITION_INFO.DeleteFile = TRUE
+                bool armed = SetFileInformationByHandle(h19, 4 /*FileDispositionInfo*/, disp, 1);
+                Marshal.FreeHGlobal(disp);
+                Check("delete-pending armed on main stream", armed);
+                IntPtr ads = CreateFileW(d19 + ":probe:$DATA", GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    IntPtr.Zero, CREATE_ALWAYS, 0, IntPtr.Zero);
+                int adsErr = ads == new IntPtr(-1) ? Marshal.GetLastWin32Error() : 0;
+                Info("ADS create under delete-pending: " +
+                    (adsErr == 0 ? "SUCCEEDED" : "failed Win32 " + adsErr));
+                Check("ADS creatable while main stream delete-pending", adsErr == 0);
+                if (ads != new IntPtr(-1)) CloseHandle(ads);
+                CloseHandle(h19); // last handle close -> delete-pending fires
+                Check("delete-pending removed whole file on close", !File.Exists(d19));
+            }
+            File.Delete(d19);
+
             Console.WriteLine("\n==== RESULT: PASS=" + _pass + " FAIL=" + _fail + " ====");
             return _fail == 0 ? 0 : 1;
         }
