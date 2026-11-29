@@ -719,11 +719,10 @@ internal static class ReFsCloneTest
             }
             File.Delete(d18s); File.Delete(d18d);
 
-            // [19] delete-pending must cover the ADS/metadata phase: verify an ADS
-            // can be created while the MAIN stream is delete-pending (main handle
-            // carries FILE_SHARE_DELETE), and that closing the handle removes the
-            // whole file. This is the capability the engine relies on to keep
-            // delete-pending armed until every stream is on disk (no crash window).
+            // [19] documents the constraint that fixes the engine's finalize order:
+            // an ADS CANNOT be created while the main stream is delete-pending
+            // (Win32 5), so the engine must disarm delete-pending before ADS copy.
+            // Also confirms closing the handle removes the whole file.
             Console.WriteLine("\n[19] ADS creation under delete-pending main stream");
             var d19 = Path.Combine(dir, "d19.dp");
             File.Delete(d19);
@@ -747,7 +746,7 @@ internal static class ReFsCloneTest
                 int adsErr = ads == new IntPtr(-1) ? Marshal.GetLastWin32Error() : 0;
                 Info("ADS create under delete-pending: " +
                     (adsErr == 0 ? "SUCCEEDED" : "failed Win32 " + adsErr));
-                Check("ADS creatable while main stream delete-pending", adsErr == 0);
+                Check("ADS blocked while main stream delete-pending (must disarm first)", adsErr == 5);
                 if (ads != new IntPtr(-1)) CloseHandle(ads);
                 CloseHandle(h19); // last handle close -> delete-pending fires
                 Check("delete-pending removed whole file on close", !File.Exists(d19));

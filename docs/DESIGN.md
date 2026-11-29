@@ -163,6 +163,8 @@ DPI PerMonitorV2 + longPathAware manifest，`AutoScaleMode=Dpi`（96 DPI 基准�
 - 块克隆不是快照：克隆期间源被并发写入不保证一致。
 - delete-pending 不跨 OS 崩溃持久化；崩溃后可能留半成品（NTFS/ReFS 皆然）。
 - ADS 只复制数据，不单独镜像命名流的时间戳/ACL（安全描述符随主文件统一设置）。
+  ADS 创建要求主数据流非删除待决（CI [19] 实测 Win32 5），故须先解除标记再复制 ADS；
+  解除后到完成之间进程若崩溃可能留下主数据完整、命名流不完整的目标（API 固有限制）。
 - 同卷判定用卷序列号代理（理论上可碰撞）；FSCTL 自身亦会拒绝跨卷。
 - GUI 截图为整窗渲染（含标题栏与状态栏），用于布局与状态验证；
   原生打开/另存为对话框另经 PrintWindow 抓取并纳入产物。
@@ -288,18 +290,18 @@ GUI 仅保留块克隆路径；元数据保真：时间戳/属性经 `FileBasicI
   的 AutoSize 行与百分比列，不用固定像素行高；按钮 AutoSize，尺寸随字体度量变化。
   配合 app.config 的 PerMonitorV2 与 manifest，跨显示器拖动时由 WinForms 重新缩放。
 
-### 11. 2.1.3 精简引擎：删除待决覆盖收尾 + 移除冗余兜底
+### 11. 2.1.3 精简引擎：移除冗余兜底（ADS 重排序经实测否决）
 
-- **收尾顺序**：`SetDisposition(hOut, false)` 推迟到 ADS、元数据、稀疏重标全部落地之后，
-  作为最后一步。删除待决自创建后立即 armed、贯穿整个收尾，任何此前的失败或进程终止
-  都随句柄关闭删除目标。ADS 为独立流，主数据流删除待决时仍可创建（主句柄带
-  `FILE_SHARE_DELETE`）；CI 用例 [19] 实测该能力，[18] 验证新顺序下 ADS 与主数据一致。
+- **曾尝试**把解除删除待决推迟到 ADS/元数据之后以闭合崩溃窗口；**CI 实测否决并撤回**：
+  主数据流删除待决时创建 ADS 返回 **Win32 5**（用例 [19]），故 ADS 复制**必须**先解除标记。
+  原"先解除再复制 ADS"的顺序正确且必要；解除后到完成的崩溃窗口是该 API 的固有限制（§5）。
+- **收尾清理**：解除标记后删除待决不再自动清理，ADS/元数据阶段若失败用一个局部 `catch`
+  关句柄 + `DeleteFileW(dst)` 清除（真实失败路径，非臆想窗口）；主克隆/尾部阶段失败仍由
+  armed 的删除待决随 `finally` 关句柄清理。较原通用 catch + 两个布尔 + 独立方法更简。
 - **移除冗余兜底/兼容层**（引擎自身校验后不可能触发者）：
-  - `CleanupUnarmed` 的 `DeleteFileW` 兜底与 `catch` 块、`created`/`dispositionSet` 跟踪：
-    删除待决紧跟 `CREATE_NEW` armed，`finally` 关句柄即清理所有真实失败路径，无需额外兜底。
   - `OpenSource`：句柄属性失败回退 `GetFileAttributesW(src)`、`cluster==0 → 4096` 猜测。
   - `TryProbe`：非目录的第二次 backup-semantics 重试、句柄属性失败回退路径属性分支。
   - `AttributesOfHandle` 的兜底 `catch`；`EnumerateAlternateStreams` 对不可能错误的告警。
-  - 随之失去引用的 `DeleteFileW` P/Invoke。
-- **保留**：取消/跨卷/目标已存在/源占用/引用上限 347/FSCTL 失败等真实错误路径，
-  以及 `Win32ExceptionEx` 中文提示、读循环 `n==0` 终止守卫（防死循环，非兜底）。
+  - FSCTL 失败路径与循环后的重复 `FreeHGlobal`（统一由 `finally` 释放）。
+- **保留**：取消/跨卷/目标已存在/源占用/引用上限 347/FSCTL 失败/ADS 失败等真实错误路径，
+  `Win32ExceptionEx` 中文提示，读循环 `n==0` 终止守卫（防死循环，非兜底）。

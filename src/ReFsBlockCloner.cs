@@ -13,9 +13,10 @@
 //   * Sparse attribute, integrity streams, timestamps/attributes, named
 //     alternate data streams (ordinary I/O) and the owner/group/DACL security
 //     descriptor are MIRRORED from the source.
-//   * Delete-pending is armed immediately after CREATE_NEW and stays armed until
-//     every stream and metadata is on disk; closing the handle on any failure
-//     removes the target (process-level cleanup, not crash-persistent).
+//   * Delete-pending is armed immediately after CREATE_NEW and covers the main
+//     clone + tail (handle close on failure removes the target). It is disarmed
+//     before ADS copy because ADS creation requires the main stream not be
+//     delete-pending; a failed ADS/metadata phase is removed via DeleteFileW.
 //   * FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX + SOURCE_ATOMIC is deliberately NOT
 //     used: its per-call source atomicity overlaps our cleanup guarantees and
 //     adds source-side serialization cost (see DESIGN.md audit).
@@ -128,6 +129,10 @@ namespace ReFsBlockClone
             string lpFileName, uint dwDesiredAccess, uint dwShareMode,
             IntPtr lpSecurityAttributes, uint dwCreationDisposition,
             uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool DeleteFileW(string lpFileName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -345,25 +350,35 @@ namespace ReFsBlockClone
                 cancellationToken.ThrowIfCancellationRequested();
                 if (progress != null) progress.Report(new CloneProgress((long)srcSize, (long)srcSize));
 
-                // delete-pending stays armed until every stream and metadata is on
-                // disk; ADS are separate streams, creatable while the main stream is
-                // delete-pending (main handle has FILE_SHARE_DELETE). CI case [19].
-                CopyAlternateStreams(src, dst, altStreams, cancellationToken);
-                CopyMetadata(hIn, hOut);
-                if (srcSparse)
-                {
-                    uint sparseDummy;
-                    NativeMethods.DeviceIoControl(hOut, NativeMethods.FSCTL_SET_SPARSE,
-                        IntPtr.Zero, 0, IntPtr.Zero, 0, out sparseDummy, IntPtr.Zero);
-                }
+                // ADS creation requires the main stream NOT delete-pending (CI [19]:
+                // Win32 5 otherwise), so disarm here. From this point delete-pending
+                // no longer auto-removes the target; a failed ADS/metadata phase is
+                // cleaned up explicitly below.
                 SetDisposition(hOut, false);
+                try
+                {
+                    CopyAlternateStreams(src, dst, altStreams, cancellationToken);
+                    CopyMetadata(hIn, hOut);
+                    if (srcSparse)
+                    {
+                        uint sparseDummy;
+                        NativeMethods.DeviceIoControl(hOut, NativeMethods.FSCTL_SET_SPARSE,
+                            IntPtr.Zero, 0, IntPtr.Zero, 0, out sparseDummy, IntPtr.Zero);
+                    }
+                }
+                catch
+                {
+                    CloseIfValid(hOut); hOut = IntPtr.Zero;
+                    NativeMethods.DeleteFileW(dst);
+                    throw;
+                }
                 _log("克隆完成。");
             }
             finally
             {
                 if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
                 CloseIfValid(hIn);
-                CloseIfValid(hOut); // delete-pending armed on any failure -> target removed
+                CloseIfValid(hOut); // pre-disarm failure: delete-pending removes target
             }
         }
 
