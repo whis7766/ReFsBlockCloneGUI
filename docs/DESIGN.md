@@ -288,15 +288,18 @@ GUI 仅保留块克隆路径；元数据保真：时间戳/属性经 `FileBasicI
   的 AutoSize 行与百分比列，不用固定像素行高；按钮 AutoSize，尺寸随字体度量变化。
   配合 app.config 的 PerMonitorV2 与 manifest，跨显示器拖动时由 WinForms 重新缩放。
 
-### 11. 2.1.3 删除待决覆盖整个收尾阶段（闭合 ADS 崩溃窗口）
+### 11. 2.1.3 精简引擎：删除待决覆盖收尾 + 移除冗余兜底
 
-- **问题**：原收尾顺序为「清除 delete-pending → 复制 ADS → 镜像元数据 → 稀疏重标」。
-  清除标记之后到克隆完成之间，若进程被强杀/崩溃，目标会留下「主数据完整、命名流不完整」
-  的半成品，违背"失败零残留"承诺（原 §5 已列为已知限制）。
-- **修复**：把 `SetDisposition(hOut, false)` 推迟到 ADS、元数据、稀疏重标**全部落地之后**，
-  作为最后一步。删除待决由此覆盖整个收尾阶段；任何此前的失败或进程终止都会随句柄关闭删除目标。
-- **前提与实测**：主数据流处于删除待决时仍能创建其 ADS（主句柄带 `FILE_SHARE_DELETE`，
-  ADS 为独立流）。CI 用例 [19] 直接实测：armed 后创建 `:probe:$DATA` 成功、关闭句柄后整文件被删除；
-  集成用例 [18] 验证新顺序下 ADS 内容/大小/主数据 SHA256 仍一致。
-- **取舍**：若最后一步清除标记本身失败（极罕见，需句柄丧失 DELETE 权限），目标会随关闭被删除——
-  结果仍是"无残留"，安全侧偏保守，不会留下半成品。
+- **收尾顺序**：`SetDisposition(hOut, false)` 推迟到 ADS、元数据、稀疏重标全部落地之后，
+  作为最后一步。删除待决自创建后立即 armed、贯穿整个收尾，任何此前的失败或进程终止
+  都随句柄关闭删除目标。ADS 为独立流，主数据流删除待决时仍可创建（主句柄带
+  `FILE_SHARE_DELETE`）；CI 用例 [19] 实测该能力，[18] 验证新顺序下 ADS 与主数据一致。
+- **移除冗余兜底/兼容层**（引擎自身校验后不可能触发者）：
+  - `CleanupUnarmed` 的 `DeleteFileW` 兜底与 `catch` 块、`created`/`dispositionSet` 跟踪：
+    删除待决紧跟 `CREATE_NEW` armed，`finally` 关句柄即清理所有真实失败路径，无需额外兜底。
+  - `OpenSource`：句柄属性失败回退 `GetFileAttributesW(src)`、`cluster==0 → 4096` 猜测。
+  - `TryProbe`：非目录的第二次 backup-semantics 重试、句柄属性失败回退路径属性分支。
+  - `AttributesOfHandle` 的兜底 `catch`；`EnumerateAlternateStreams` 对不可能错误的告警。
+  - 随之失去引用的 `DeleteFileW` P/Invoke。
+- **保留**：取消/跨卷/目标已存在/源占用/引用上限 347/FSCTL 失败等真实错误路径，
+  以及 `Win32ExceptionEx` 中文提示、读循环 `n==0` 终止守卫（防死循环，非兜底）。

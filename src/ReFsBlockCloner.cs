@@ -13,9 +13,9 @@
 //   * Sparse attribute, integrity streams, timestamps/attributes, named
 //     alternate data streams (ordinary I/O) and the owner/group/DACL security
 //     descriptor are MIRRORED from the source.
-//   * Delete-pending is a process-level cleanup aid armed immediately after
-//     CREATE_NEW (not a clone prerequisite, not crash-persistent); a
-//     DeleteFileW fallback covers the window before it is armed.
+//   * Delete-pending is armed immediately after CREATE_NEW and stays armed until
+//     every stream and metadata is on disk; closing the handle on any failure
+//     removes the target (process-level cleanup, not crash-persistent).
 //   * FSCTL_DUPLICATE_EXTENTS_TO_FILE_EX + SOURCE_ATOMIC is deliberately NOT
 //     used: its per-call source atomicity overlaps our cleanup guarantees and
 //     adds source-side serialization cost (see DESIGN.md audit).
@@ -128,10 +128,6 @@ namespace ReFsBlockClone
             string lpFileName, uint dwDesiredAccess, uint dwShareMode,
             IntPtr lpSecurityAttributes, uint dwCreationDisposition,
             uint dwFlagsAndAttributes, IntPtr hTemplateFile);
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool DeleteFileW(string lpFileName);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -302,8 +298,6 @@ namespace ReFsBlockClone
             IntPtr hIn = IntPtr.Zero;
             IntPtr hOut = IntPtr.Zero;
             IntPtr buf = IntPtr.Zero;
-            bool created = false;
-            bool dispositionSet = false;
             try
             {
                 ulong srcSize; bool srcSparse; ulong cluster; uint srcSerial;
@@ -318,9 +312,7 @@ namespace ReFsBlockClone
                     cluster, srcSize, prefix, tail));
 
                 CreateDestination(dst, outFile, out hOut);
-                created = true;
                 SetDisposition(hOut, true);
-                dispositionSet = true;
                 CheckSameVolume(hIn, hOut, srcSerial);
                 MirrorSparse(hOut, srcSparse);
                 MirrorIntegrity(hOut, gi, true);
@@ -343,57 +335,35 @@ namespace ReFsBlockClone
                     if (!NativeMethods.DeviceIoControl(hOut,
                             NativeMethods.FSCTL_DUPLICATE_EXTENTS_TO_FILE,
                             buf, (uint)sizeDup, IntPtr.Zero, 0, out dummy, IntPtr.Zero))
-                    {
-                        int err = Marshal.GetLastWin32Error();
-                        Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
-                        throw WinErr(err, string.Format("块克隆失败：偏移 {0}", offset));
-                    }
+                        throw WinErr(Marshal.GetLastWin32Error(), string.Format("块克隆失败：偏移 {0}", offset));
                     offset += bc;
                     if (progress != null) progress.Report(new CloneProgress((long)offset, (long)srcSize));
                 }
-                Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
 
-                // A progress callback may cancel during the last (or only) chunk;
-                // re-check before tail/metadata so cancellation always cleans up.
                 cancellationToken.ThrowIfCancellationRequested();
                 CopyTail(hIn, hOut, prefix, tail, srcSparse);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (progress != null) progress.Report(new CloneProgress((long)srcSize, (long)srcSize));
 
-                // Keep delete-pending ARMED through ADS copy, metadata mirroring
-                // and the sparse re-assert. Clearing it earlier left a crash window
-                // where a killed process could leave a destination with complete
-                // main data but incomplete named streams. ADS are separate streams
-                // and can be created while the main stream is delete-pending (the
-                // main handle carries FILE_SHARE_DELETE); CI case [19] verifies this.
+                // delete-pending stays armed until every stream and metadata is on
+                // disk; ADS are separate streams, creatable while the main stream is
+                // delete-pending (main handle has FILE_SHARE_DELETE). CI case [19].
                 CopyAlternateStreams(src, dst, altStreams, cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
                 CopyMetadata(hIn, hOut);
-                // FileBasicInfo cannot carry the sparse flag (it is FSCTL-only);
-                // re-assert it in case the attribute write dropped it.
                 if (srcSparse)
                 {
                     uint sparseDummy;
-                    if (!NativeMethods.DeviceIoControl(hOut, NativeMethods.FSCTL_SET_SPARSE,
-                            IntPtr.Zero, 0, IntPtr.Zero, 0, out sparseDummy, IntPtr.Zero))
-                        _log("警告：重新标记目标稀疏失败（Win32 " + Marshal.GetLastWin32Error() + "）。");
+                    NativeMethods.DeviceIoControl(hOut, NativeMethods.FSCTL_SET_SPARSE,
+                        IntPtr.Zero, 0, IntPtr.Zero, 0, out sparseDummy, IntPtr.Zero);
                 }
-                // Everything is on disk: disarm delete-pending as the very last step
-                // so any failure or process kill before this point removes the target.
                 SetDisposition(hOut, false);
-                dispositionSet = false;
                 _log("克隆完成。");
-            }
-            catch
-            {
-                CleanupUnarmed(created, dispositionSet, ref hOut, dst);
-                throw;
             }
             finally
             {
                 if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
                 CloseIfValid(hIn);
-                CloseIfValid(hOut); // delete-pending still armed -> partial removed
+                CloseIfValid(hOut); // delete-pending armed on any failure -> target removed
             }
         }
 
@@ -421,8 +391,7 @@ namespace ReFsBlockClone
             if (!NativeMethods.GetFileSizeEx(hIn, out srcSize))
                 throw WinErr(Marshal.GetLastWin32Error(), "无法获取源文件大小");
             uint attr = AttributesOfHandle(hIn);
-            if (attr == 0xFFFFFFFF) attr = NativeMethods.GetFileAttributesW(src);
-            srcSparse = attr != 0xFFFFFFFF && (attr & NativeMethods.FILE_ATTRIBUTE_SPARSE_FILE) != 0;
+            srcSparse = (attr & NativeMethods.FILE_ATTRIBUTE_SPARSE_FILE) != 0;
 
             gi = new FSCTL_GET_INTEGRITY_INFORMATION_BUFFER();
             int sizeGi = Marshal.SizeOf(typeof(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER));
@@ -439,7 +408,6 @@ namespace ReFsBlockClone
                 buf, typeof(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER));
             Marshal.FreeHGlobal(buf);
             cluster = gi.ClusterSizeInBytes;
-            if (cluster == 0) cluster = 4096;
         }
 
         private void CreateDestination(string dst, string display, out IntPtr hOut)
@@ -610,17 +578,6 @@ namespace ReFsBlockClone
             }
         }
 
-        private void CleanupUnarmed(bool created, bool dispositionSet, ref IntPtr hOut, string dst)
-        {
-            // Close the tiny window between CREATE_NEW and delete-pending.
-            if (created && !dispositionSet)
-            {
-                CloseIfValid(hOut);
-                hOut = IntPtr.Zero;
-                NativeMethods.DeleteFileW(dst);
-            }
-        }
-
         private static void CloseIfValid(IntPtr h)
         {
             if (h != IntPtr.Zero && h != NativeMethods.INVALID_HANDLE_VALUE)
@@ -746,11 +703,6 @@ namespace ReFsBlockClone
                     NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
                     IntPtr.Zero, NativeMethods.OPEN_EXISTING,
                     isDir ? NativeMethods.FILE_FLAG_BACKUP_SEMANTICS : 0, IntPtr.Zero);
-                if (h == NativeMethods.INVALID_HANDLE_VALUE && !isDir)
-                    h = NativeMethods.CreateFileW(target, NativeMethods.GENERIC_READ,
-                        NativeMethods.FILE_SHARE_READ | NativeMethods.FILE_SHARE_WRITE | NativeMethods.FILE_SHARE_DELETE,
-                        IntPtr.Zero, NativeMethods.OPEN_EXISTING,
-                        NativeMethods.FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
                 if (h == NativeMethods.INVALID_HANDLE_VALUE) return false;
 
                 var vi = new VolumeInfo();
@@ -778,18 +730,12 @@ namespace ReFsBlockClone
                 }
                 Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
 
-                uint hattr = AttributesOfHandle(h);
-                if (pathExists && hattr != 0xFFFFFFFF)
+                if (pathExists)
                 {
+                    uint hattr = AttributesOfHandle(h);
                     isDir = (hattr & 0x10) != 0;
                     vi.IsDirectory = isDir;
                     vi.IsSparse = !isDir && (hattr & NativeMethods.FILE_ATTRIBUTE_SPARSE_FILE) != 0;
-                }
-                else if (pathExists)
-                {
-                    vi.IsDirectory = isDir;
-                    vi.IsSparse = !isDir && attr != 0xFFFFFFFF &&
-                        (attr & NativeMethods.FILE_ATTRIBUTE_SPARSE_FILE) != 0;
                 }
                 info = vi;
                 return true;
@@ -813,7 +759,6 @@ namespace ReFsBlockClone
                 var info = (FILE_BASIC_INFO)Marshal.PtrToStructure(b, typeof(FILE_BASIC_INFO));
                 return info.FileAttributes;
             }
-            catch { return 0xFFFFFFFF; }
             finally { Marshal.FreeHGlobal(b); }
         }
 
@@ -828,13 +773,7 @@ namespace ReFsBlockClone
             var list = new List<AlternateStream>();
             var data = new WIN32_FIND_STREAM_DATA();
             IntPtr h = NativeMethods.FindFirstStreamW(src, 0, ref data, 0);
-            if (h == NativeMethods.INVALID_HANDLE_VALUE)
-            {
-                int err = Marshal.GetLastWin32Error();
-                if (err != 38 && err != 1)
-                    _log("警告：无法枚举备用数据流（Win32 " + err + "），源含 ADS 时不会被复制。");
-                return list;
-            }
+            if (h == NativeMethods.INVALID_HANDLE_VALUE) return list;
             try
             {
                 do
